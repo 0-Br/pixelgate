@@ -1,174 +1,271 @@
 # pixelgate
 
-pixelgate is a stdio MCP server that gives Claude Code two image tools, `generate_image` and `edit_image`. Requests go only to a CLIProxyAPI gateway on the loopback interface, which forwards them to GPT Image models using your own ChatGPT subscription; pixelgate itself holds no upstream credentials. It is an unofficial personal project and is not affiliated with or endorsed by OpenAI or Anthropic. Routing a subscription through a gateway may conflict with the providers' terms of service, so use it at your own risk. The rest of this document is in Chinese.
+pixelgate is an image-generation toolbox for ChatGPT subscribers: a Python library, a command line, and a stdio MCP server for agent hosts such as Claude Code. It submits batches of image tasks in parallel, keeps every image with a full record in a local library, and provides commands to view, pick, revise, export and clean them. Requests go only to a CLIProxyAPI gateway on the loopback interface, which forwards them to GPT Image models using your own ChatGPT subscription; pixelgate itself holds no upstream credentials. It is an unofficial personal project and is not affiliated with or endorsed by OpenAI or Anthropic. Routing a subscription through a gateway may conflict with the providers' terms of service, so use it at your own risk. The rest of this document is in Chinese.
 
 ## 1. 这是什么
 
-pixelgate 是一个 stdio 传输的 MCP 服务，向 Claude Code 提供生成图片与编辑图片两个工具。它把请求发给本机回环地址上的 CLIProxyAPI 网关，由网关用 ChatGPT 订阅的凭据转发到 GPT Image 后端；[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 是一个开源的模型 API 代理程序。pixelgate 不持有任何上游凭据，也不调用网关的管理接口；每次调用生成一张图，图片连同这次调用的记录（`receipt.json`）写进您指定的目录。
+pixelgate 是一个出图工具箱：您一次提交一批出图任务，pixelgate 并行执行，每个任务可以出几个候选；出的图连同提示词与完整的记录存入本机的生成库，之后可以查看、挑选、修改、导出与清理。pixelgate 有两个入口：命令行 `pixelgate`，以及供 Claude Code 这类 agent 宿主使用的 MCP 服务。
 
-支持的客户端是 Claude Code，包括经 [claudex](https://github.com/0-Br/claudex) 启动的 Claude Code 会话（claudex 是一个启动器，把 Claude Code 的模型请求转到同一个本机网关）。Codex 自带原生的图像生成能力，不需要也不支持接入本服务。
+pixelgate 把请求发给本机回环地址上的 CLIProxyAPI 网关，由网关使用 ChatGPT 订阅的凭据转发到 GPT Image 后端；[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 是一个开源的模型 API 代理程序。pixelgate 不持有任何上游凭据，也不调用网关的管理接口。
 
-## 2. 前置条件
+pixelgate 适合已经在本机运行这样一个网关、并且常常成批出图的使用者，例如需要一套风格统一的配图，或者一个画面的几个候选。pixelgate 只走订阅路线：在这条路线上起作用的只有提示词、透明背景、参考图与按文字的修改，型号、尺寸与质量档都不能由您选择。您需要按量付费的 API，或者需要指定型号或尺寸时，pixelgate 不适用。
+
+pixelgate 处于 0.x 阶段，不承诺兼容：配置的键、命令、MCP 工具与生成库的格式都可能在任何一次发布里改变。每个版本的变化与升级之后要做的事，写在对应的 [GitHub Release](https://github.com/0-Br/pixelgate/releases) 里。
+
+## 2. 准备
 
 - uv，以及 uv 托管的 Python 3.14（`uv python install --no-bin 3.14`）。
-- 一个在本机运行的 CLIProxyAPI 网关：已用 ChatGPT 订阅登录，监听 `127.0.0.1` 上的某个端口，并配置了一个供客户端使用的 key。pixelgate 要求这个 key 是 64 位小写十六进制串，可以用 `openssl rand -hex 32` 生成。
-- helper：一个读取这个 key 的可执行文件，无参数运行，stdout 恰好输出一行 key。最简单的写法是把 key 存进一个权限 0600 的文件，helper 只 `cat` 它：
+- 一个在本机运行的 CLIProxyAPI 网关：已经使用 ChatGPT 订阅登录，监听 `127.0.0.1` 上的某个端口，并配置了一个供客户端使用的 client key。pixelgate 要求 client key 是 64 位小写十六进制串，可以使用 `openssl rand -hex 32` 生成。
+- 一个 helper，即读取 client key 的可执行文件：不带参数运行时，标准输出恰好是一行 client key。最简单的写法是把 client key 存进一个权限为 0600 的文件，helper 只打印这个文件的内容：
 
   ```sh
   #!/bin/sh
   exec cat "$HOME/.config/pixelgate/client.key"
   ```
 
-## 3. 安装
+- 建议在网关的配置里打开 `passthrough-headers: true`，这样 pixelgate 才读得到订阅里图像额度的已用百分比，因为打开之后网关才把上游的响应头转给客户端。没有打开时，用量只能按本机的记录估算，估算通常偏低。这个开关对经同一个网关工作的其他客户端同样生效。
+
+## 3. 安装与初始化
 
 ```bash
 uv tool install --managed-python --python 3.14 "pixelgate @ git+https://github.com/0-Br/pixelgate@v0.1.2"
+pixelgate init
 ```
 
-安装后命令 `pixelgate` 在 `~/.local/bin` 下。运行依赖在 `pyproject.toml` 里钉死版本，因为 `uv tool install` 不读 `uv.lock`，钉死才能与开发环境一致。升级时换 tag 重新执行同一条命令并加 `--reinstall`。
+安装之后，命令 `pixelgate` 位于 `~/.local/bin` 下。升级时，换成新的 tag 重新执行第一条命令，并加上 `--reinstall`。
 
-版本号处在 0.x 阶段：配置格式、工具参数与输出文件的目录布局可能在任何一次发布里改变，不承诺向后兼容，升级前先看本文件对应版本的说明。
+`pixelgate init` 建立本机配置目录与生成库，并把配置的模板写成 `~/.config/pixelgate/config.toml`；已经有配置时不覆盖。模板里每个键都带注释，其中必须填写的有两个：
 
-## 4. 配置
+| 键 | 含义 |
+| --- | --- |
+| `base_url` | 网关的地址，只接受 `http://127.0.0.1:<端口>/v1`；端口须显式写出，不能是 80 |
+| `client_key_helper` | helper 的绝对路径 |
+
+其余的键都有缺省值：
+
+| 键 | 含义 |
+| --- | --- |
+| `model` | 发给网关的型号名，缺省为 `gpt-image-2.6-sunburst`。在订阅路线上，这个名字不选择型号，只供网关路由 |
+| `gateway_start_command` | 连不上网关时运行一次的命令，运行之后 pixelgate 重发请求；写成参数表，缺省不运行 |
+| `max_parallel` | 同时发出而还没有返回的请求数，缺省为 6 |
+| `open_command` | 一批出完之后运行的命令，总览图的路径接在命令末尾，例如用来在编辑器里打开总览图；缺省不运行 |
+| `sheet_font` | 一个字体文件的绝对路径，用来在总览图上写出任务名；缺省时只写编号 |
+| `strip_metadata` | 缺省为 `false`，原样保存上游返回的文件；设为 `true` 时，存进生成库的图片只留像素与解码必需的数据块 |
+
+填好之后运行 `pixelgate check`：配置与各个目录都合格时，命令打印 `ok`；出现未知的键或者缺少必需的键时报错，报错里只写键名。
+
+`model` 必须是网关里只归属订阅凭据的名字，否则请求可能走付费的路线，而 pixelgate 的用量提示与授权仍然按订阅的额度计算。原因在于，同一个型号名可能同时登记在网关里别的来源之下，例如按量计费的 API key，而网关不提供按来源选路。填写之前，请经网关的管理接口 `GET /v0/management/auth-files` 与 `/v0/management/auth-files/models?name=<文件名>` 核对：这个名字只出现在订阅登录的那份凭据上时，可以直接填写；否则先在网关里给订阅凭据配一个唯一的别名（`oauth-model-alias`），再填写别名。核对时只看文件名、来源、账户类型与型号名；凭据文件的其余字段可能含有真实的 key，请不要打印。
+
+三个目录的位置可以更改：命令行选项 `--config-dir`、`--data-dir`、`--state-dir`（写在子命令之后）优先于环境变量 `PIXELGATE_CONFIG_DIR`、`PIXELGATE_DATA_DIR`、`PIXELGATE_STATE_DIR`，环境变量优先于缺省的位置。缺省的位置是 `~/.config/pixelgate`、`~/.local/share/pixelgate` 与 `~/.local/state/pixelgate`；设置了 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_STATE_HOME` 并且取值是绝对路径时，改在它们之下。
+
+## 4. 出第一批图
+
+把一批任务写成一个 TOML 文件，例如 `poster.toml`：
+
+```toml
+note = "讲座海报的配图"
+style = "扁平的矢量插画，深蓝与暖黄两种主色，线条干净，画面里没有文字。"
+aspect = "3:2"
+
+[[tasks]]
+name = "封面"
+intent = "海报顶部的主视觉"
+prompt = "一座灯塔立在夜晚的海岸，光束扫过海面。"
+candidates = 2
+
+[[tasks]]
+name = "望远镜"
+prompt = "一架指向星空的望远镜，居中，四周留白。"
+aspect = "1:1"
+transparent = true
+
+[[tasks]]
+name = "分隔带"
+prompt = "起伏的海浪组成的横向装饰带。"
+aspect = "3:1"
+```
+
+提交这一批，并等到全部出完：
 
 ```bash
-mkdir -m 700 ~/.config/pixelgate
-cp config.example.json ~/.config/pixelgate/config.json   # 在仓库根目录执行
-chmod 600 ~/.config/pixelgate/config.json
-pixelgate check-config --config ~/.config/pixelgate/config.json
+pixelgate run poster.toml
 ```
 
-`check-config` 对合法配置打印 `ok`，否则退出码 2，并在 stderr 给出错误类别。配置文件有四个字段，出现别的字段即拒绝：
+四个请求并行发出，约半分钟之后全部出完，输出的形式如下：
 
-| 字段 | 取值 |
-| --- | --- |
-| `version` | 固定为 1 |
-| `base_url` | 只接受 `http://127.0.0.1:<端口>/v1`，端口必须显式写出，不带用户名、密码、query 与 fragment |
-| `client_key_helper` | helper 的绝对路径，必须可执行；每次请求前无参数调用一次，超时 5 秒，stdout 必须恰为一行 64 位小写十六进制 |
-| `model_routes` | 两个键固定为 `gpt-image-2.5-sunburst` 与 `gpt-image-2.5-flare`，值是发往网关的请求名，缺任一键即拒绝 |
+```text
+批次 20261128T203015-ab12：4 张，已出完；completed 4
+01  封面 #1  completed  1536x1024  31.2 秒
+02  封面 #2  completed  1536x1024  28.7 秒
+03  望远镜  completed  1254x1254  24.9 秒
+04  分隔带  completed  2172x724  33.5 秒
+总览图：<生成库>/batches/20261128T203015-ab12/sheet.jpg
+```
 
-`model_routes` 的值必须是只归属订阅凭据的请求名。同一个模型名可能同时登记在网关里别的 provider（例如按量计费的 API key）下面，而网关不提供按 provider 选路，所以名字相同不等于走同一条路由。填写前经网关管理接口 `GET /v0/management/auth-files` 与 `/v0/management/auth-files/models?name=<文件名>` 核对：两个名字只出现在订阅登录的那份凭据上才能直接填；否则先在网关里给订阅凭据配一个唯一的别名（`oauth-model-alias`），再把别名填进来。核对时只看文件名、provider、账户类型与模型名，凭据文件的其余字段可能含真实的 key，不要打印。
-
-配置文件缺失、JSON 非法、版本不符、有未知字段、helper 不存在或不可执行时，服务一启动就以退出码 2 结束。网关没有运行时，工具调用返回错误类别 `gateway_unreachable`；pixelgate 不负责拉起网关。
-
-## 5. 在 Claude Code 中注册
+每张图占一行，依次是编号、任务名、状态、实际的尺寸与耗时；一个任务有几个候选时，任务名之后带候选的序号。总览图把这一批的图排成带编号的网格，编号与上面的输出相同。此后按图号（批次号加编号）操作，例如：
 
 ```bash
-claude mcp add --scope user pixelgate -- ~/.local/bin/pixelgate --config ~/.config/pixelgate/config.json
+pixelgate mark 20261128T203015-ab12/02 selected --note "光束更亮的一张"
+pixelgate export 20261128T203015-ab12/02 ./assets/cover.png
 ```
 
-注册后工具名是 `mcp__pixelgate__generate_image` 与 `mcp__pixelgate__edit_image`。两个工具在工具清单里都带 `_meta["anthropic/requiresUserInteraction"]=true`，Claude Code 每次调用前都会请用户批准。
+对一张图不满意、只想修改一处时，以这张图为父图再提交一个任务：任务里写 `parent = "20261128T203015-ab12/02"`，`prompt` 写要改什么。
 
-## 6. 工具
+## 5. 在 Claude Code 里使用
 
-| 工具 | 必填 | 可选 | 行为 |
-| --- | --- | --- | --- |
-| `generate_image` | `prompt`（非空，不超过 32,000 字符）、`output_dir`（已存在目录的绝对路径） | `references`（图片引用数组，0 到 5 张）、`model`、`size`、`quality`、`background` | 没有 `references` 时走 generations 端点；有则走 edits 端点，参考图依次作为输入图 |
-| `edit_image` | `prompt`、`parent`（图片引用）、`output_dir` | `references`（0 到 4 张，与 parent 合计不超过 5）、`mask`（图片引用）、`model`、`size`、`quality`、`background` | 走 edits 端点，parent 为第一张输入图，references 依次在后；调用记录里记下 parent |
+```bash
+claude mcp add --scope user pixelgate -- ~/.local/bin/pixelgate serve
+```
 
-图片引用的形态是 `{"path": "<绝对路径>", "sha256": "<64 位小写十六进制>"}`。发出请求前逐张核对：文件存在；不超过 32 MiB；哈希与声明一致；Pillow 能识别（png、jpeg、webp）并完整解码；宽或高不超过 8192，总像素不超过 16,777,216。发送的是读取时形成的内存快照。mask 必须与 parent 格式相同、尺寸相同，并且带 alpha 通道。
+登记之后，Claude Code 里有六个工具，名字是 `mcp__pixelgate__` 加下表的工具名。
 
-| 参数 | 取值 |
+| 工具 | 作用 |
 | --- | --- |
-| `model` | `gpt-image-2.5-sunburst`（默认）或 `gpt-image-2.5-flare`；裸名 `gpt-image-2.5`、带日期的快照名与其他型号一律拒绝 |
-| `size` | `auto`（默认）或 `<W>x<H>`：W 与 H 为 16 的倍数，宽高比在 1:3 到 3:1 之间，单边不超过 3840，总像素在 655,360 到 3,686,400 之间。官方上限是 8,294,400，超过 3,686,400 的部分被官方标为实验性，以 `size_experimental` 拒绝；超过 8,294,400 以 `size_invalid` 拒绝 |
-| `quality` | `auto`（默认）、`low`、`medium`、`high`、`xhigh`、`max` |
-| `background` | `auto`（默认）、`opaque`、`transparent`；透明背景要求输出 png 或 webp，pixelgate 固定请求 png，生成的图片带 alpha 通道；后端是否真的给出透明背景，以调用记录与解码结果为准 |
+| `generate` | 提交一批任务。缺省等到出完再返回，结果是每张图一行的文本与总览图；也可以立即返回批次号，这一批在服务进程里继续运行 |
+| `collect` | 按批次号查询或等待一批 |
+| `view` | 查看一张图（缩小的全图、裁出的局部、合成到底色上的透明图），查看一批的总览图，或者把几张图拼成对照图 |
+| `mark` | 把一张图标为选中、否决或候选，可以加一条备注 |
+| `authorize` | 发放大额的授权或 credits 的授权 |
+| `guide` | 阅读指南，主题有：提示词的写法，画幅与透明背景，成套的图与风格的统一，以代码画的图为底的重绘，图内的文字，修改，订阅路线的限制 |
 
-每次请求固定发送 `n=1`、`output_format="png"`、`stream=False`，客户端不重试。HTTP 超时为 600 秒，按单次读写操作计，所以上游持续慢速回传时，整次调用可能超过 600 秒。同一个服务进程里已有调用在跑时，第二个调用立即返回 `busy`，不排队；锁只在进程内生效，同时开着的两个 Claude Code 会话各连一个服务进程，彼此不互斥。
+六个工具里只有 `authorize` 声明每次调用都需要真人确认，所以 Claude Code 每次都会弹窗；其余五个是否弹窗，由您在 Claude Code 里的权限设置决定。导出与清理不在 MCP 里，经命令行进行。
 
-当前版本没有取消通道：客户端取消一次调用时，服务仍等工作线程跑完，那一次生成的文件与最终的调用记录照常写盘（成功即 `completed`），只是客户端拿不到返回。要知道结果，读 `output_dir` 下最新的时间戳目录里的 `receipt.json`。
+## 6. 一批任务的写法
 
-成功时，`structuredContent` 是调用记录的摘要，`content` 是一段文本（图片路径、预览路径、尺寸、格式、state）加一个 JPEG 预览图像块。预览质量 85，最长边从 768 像素起，按 100 KB 的 base64 预算依次降到 512、384；仍超预算就省略图像块，并在 `warnings` 里记 `preview_omitted`。失败时 `isError=true`，文本只含错误类别与不含敏感信息的字段，`structuredContent` 同样是调用记录的摘要。
+一批由共用的项与若干任务组成。批次文件可以是 TOML 或 JSON，`generate` 工具的参数是同样的结构。
 
-## 7. 输出的文件
-
-每次调用在 `output_dir` 下排他创建目录 `<UTC 时间戳>-<uuid4 前 8 位>/`（目录权限 0700，文件 0600），内容如下：
-
-| 文件 | 内容 |
-| --- | --- |
-| `inputs/` | 输入图与 mask 的快照副本：`parent.<ext>`、`ref-<n>.<ext>`、`mask.<ext>`；没有输入图的纯生成调用不建这个目录 |
-| `prompt.txt` | 发出的 prompt |
-| `request.json` | 发出的参数，不含凭据与图片字节 |
-| `receipt.json` | 调用记录，字段见下表 |
-| `image.png` | 上游返回的原图，不转码 |
-| `preview.jpg` | 独立的预览副本 |
-
-输入预检失败时不创建目录；任何目标文件已经存在即报 `artifact_collision`，不覆盖。
-
-调用记录的字段（缺失的值写 null，不拿请求值冒充返回值）：
-
-| 键 | 类型 | 说明 |
+| 层 | 项 | 含义 |
 | --- | --- | --- |
-| `schema` | int | 固定为 1 |
-| `request_id` | str | 本地生成的 uuid4 |
-| `operation` | str | `generate` 或 `edit` |
-| `state` | str | `started`、`completed`、`failed`、`unknown` |
-| `requested_model`、`route_model` | str | 调用时指定的型号，与发往网关的请求名 |
-| `actual_model` | str 或 null | 上游响应里的 model 字段 |
-| `requested_size`、`requested_quality`、`requested_background` | str | 发出的值 |
-| `parent`、`references`、`mask` | 引用对象、数组、引用对象或 null | 输入图引用 |
-| `started_at` | str | ISO 8601 UTC，在请求发出前写入 |
-| `finished_at` | str 或 null | 到达终态的时间 |
-| `output` | 对象或 null | `{path, sha256, format, width, height, bytes}` |
-| `size_mismatch` | bool | 请求的尺寸不是 auto、实际尺寸又不同时为 true |
-| `usage` | 对象或 null | 上游 usage 中的 `input_tokens`、`output_tokens`、`total_tokens` |
-| `upstream_request_id` | str 或 null | 响应头 `x-request-id` |
-| `revised_prompt` | str 或 null | 上游返回的改写后 prompt，原样记录 |
-| `preview` | 对象或 null | `{path, bytes, edge}` |
-| `error` | 对象或 null | `{category, http_status, message_safe}` |
-| `warnings` | str 数组 | `size_mismatch`、`preview_omitted` |
+| 批 | `note` | 这一批是什么，写在总览图的标题上 |
+| 批 | `style` | 共用的风格段，拼在每个任务的提示词之前 |
+| 批 | `preset` | 风格预设的名字；风格预设给出风格段、参考图与画幅的缺省 |
+| 批 | `references` | 共用的参考图 |
+| 批 | `aspect`、`transparent` | 画幅与透明背景的缺省 |
+| 任务 | `name` | 任务名，一批之内唯一 |
+| 任务 | `prompt` | 任务的提示词 |
+| 任务 | `intent` | 这张图要说明什么；只写进记录，不发给上游 |
+| 任务 | `candidates` | 候选数，缺省为 1，至多 8；每个候选是一次独立的请求 |
+| 任务 | `aspect`、`transparent`、`references` | 覆盖或追加这一批的缺省 |
+| 任务 | `parent` | 父图；给出父图，就是对这张图的修改 |
 
-state 的含义：`started` 在请求发出前写入；`completed` 只在图片解码成功、全部文件写盘之后写入；请求发出后连接中断、超时或写盘前中断，写 `unknown`；本地预检失败、建连失败（请求没有发出）与上游返回明确错误，写 `failed`。调用记录停在 `started` 的，是进程被杀或机器重启留下的，应理解为“上游结果未知”；当前版本不做恢复扫描。MCP 返回的摘要包含 `request_id`、`operation`、`state`、`requested_model`、`actual_model`、`output`、`preview`、`size_mismatch`、`usage`、`error`、`warnings`、`artifact_dir`。
+- 图片的引用（`references` 与 `parent`）写文件的绝对路径或者图号。输入图须是 PNG、JPEG 或 WebP，单个文件不超过 32 MiB，边长不超过 8192 像素；长边超过 2048 像素的输入图由 pixelgate 缩小之后再发送，原文件不改动。
+- 画幅写成 `宽:高`，两数之比在 1:3 与 3:1 之间。订阅路线上只有提示词里的文字决定画幅，所以 pixelgate 把画幅换成一句话拼进提示词；出图的总像素由上游决定，在 157 万上下。
+- 要求透明背景时，得到带透明通道的 PNG。
+- 一批至多 64 个任务，一个任务的输入图至多 16 张，提示词合成之后至多 32000 个字符。
+- 反复使用的风格可以存成风格预设：`pixelgate preset save <名字> --style "…" --reference <图号> --aspect 3:2`，之后的批次只需写 `preset = "<名字>"`。
 
-`output_dir` 由您在调用时给出，pixelgate 不设默认值。建议固定用一个用户级的生成库，例如 `~/.local/share/pixelgate/`，放在任何 git 仓库之外：每个时间戳目录保存一次调用的全部输出，用于溯源与核对额度，数量会随着试构图和改稿不断增长。选中的成品由您复制进项目自己的资产目录，随项目做版本管理。清理时按时间戳目录整个删除，删之前看一眼 `receipt.json`，确认没有别处还在引用它；pixelgate 不做自动清理。
+提示词的写法、成套的图怎样统一风格、订阅路线有哪些限制，见 `pixelgate guide`。
 
-## 8. 错误类别
+## 7. 命令一览
 
-下表列出全部错误类别：
+| 命令 | 作用 |
+| --- | --- |
+| `init`、`check` | 建立本机配置目录与生成库；校验配置与各个目录 |
+| `serve` | 运行 MCP 服务 |
+| `run <文件>` | 提交一批任务并等到出完；有图没有出成时，退出码为 1 |
+| `status [批次号]`、`cancel <批次号>` | 查看进行中的批次或某一批的状态；取消一批 |
+| `list`、`show <图号或批次号>` | 按批次、状态与时间列出图；查看一张图或一批的记录 |
+| `source <文件>` | 按文件的内容反查这个文件出自哪张图，对原图与导出的文件都有效 |
+| `view <图号> -o <文件>`、`sheet <引用…> -o <文件>` | 把视图、总览图或对照图写成文件 |
+| `mark <图号> <标记>`、`note <图号> <文本>` | 修改标记；添加备注 |
+| `export <图号> <目标>` | 把图复制到目标，可以转成 JPEG 或 WebP，也可以缩小长边 |
+| `preset list`、`show`、`save`、`remove` | 管理风格预设 |
+| `usage` | 订阅里图像额度的读数，当前窗口里出了几张，生成库占用的空间 |
+| `clean` | 清理；不带 `--apply` 时只预演 |
+| `authorize <large 或 credits> <张数> <用途>` | 发放授权；只在交互的终端里运行 |
+| `guide [主题]` | 打印指南 |
+
+每条命令的选项见 `pixelgate <命令> --help`。结果写到标准输出，诊断写到错误输出；退出码 0 表示成功，1 表示运行失败，2 表示用法或配置错误。`list`、`show`、`status`、`usage` 与 `source` 带 `--json` 时输出 JSON。
+
+要让一批在后台运行时，把整条 `pixelgate run` 命令放到后台；pixelgate 自己不分离进程。取消一批之后，还没有发出的任务不再发出，已经发出的请求照常做完。
+
+## 8. 生成库与记录
+
+生成库是一个目录，主要的内容如下。
+
+```text
+~/.local/share/pixelgate/
+  format                     格式版本
+  batches/<批次号>/
+    batch.json               这一批的请求与状态
+    <编号>.png               每张图
+    <编号>.json              每张图的记录
+    sheet.jpg                总览图
+  inputs/<sha256>.<后缀>     输入图，相同的内容只存一份
+  presets/<名字>.toml        风格预设
+```
+
+每张图的记录写明：发出的提示词全文与它的各个组成部分；每张输入图的摘要与来源，父图的图号；请求的状态与发了几次；图片的摘要、宽高、色彩模式与透明通道的统计；上游返回的尺寸、档位、token 用量与请求编号；标记、备注与导出的去处。缺失的值记为 null，不以请求的值代替上游返回的值。
+
+请求的状态有四种。
+
+| 状态 | 含义 |
+| --- | --- |
+| `started` | 请求发出之前写下；一批还在执行时，已经发出、还没有返回的图处于这个状态。执行它的进程中途结束之后，记录停在这个状态，查询时按中断报告，上游的结果未知 |
+| `completed` | 图片已经完整解码并写盘 |
+| `failed` | 请求没有发出，或者上游明确返回了错误 |
+| `unknown` | 请求已经发出而结果不明，例如超时或连接中断；上游可能已经出图 |
+
+连不上网关时，pixelgate 运行一次配置里的启动命令，再重发请求；结果未知时重发一次，重发可能使上游多出一张图；上游明确返回错误时不重发。
+
+导出的只有图片本身：提示词与记录留在生成库里，导出的去处记进这张图的记录；`pixelgate source <文件>` 可以按一个文件反查它出自哪张图。导出不覆盖已有的文件。不带选项时，导出的文件与生成库里的原图逐字节相同；转成别的格式或者缩小之后，导出的文件只含像素，不带原图里的附加数据。
+
+已导出与选中的图永久保留。`pixelgate clean` 可以删除 60 天之前的候选与否决的图，以及 7 天之前失败的记录；被保留的图，其父图与参考图一并保留；风格预设引用的图同样保留。清理缺省只预演，带上 `--apply` 才执行。
+
+## 9. 用量与授权
+
+图像请求消耗订阅里按 24 小时计的图像额度。pixelgate 从上游的响应头读取当前窗口的已用百分比（见第 2 节的网关开关）；读不到时按本机的记录估算，并在输出里写明是估算。用量的把关以网关后面只有一个订阅账户为前提；网关里登记了几个账户的订阅凭据时，读数可能在几个窗口之间交替，提示与授权的判断不再可靠。
+
+- 已用达到 50%、80%、100% 时，结果里各带一次提示；平时的结果不写消耗。
+- 一次提交预计超过窗口总量的十分之一时，pixelgate 拒绝这次提交，错误类别是 `approval_required`；您需要先取得大额的授权。
+- 已用加上这一批的预计达到 100% 时，这一批可能动用账户的 credits，需要先取得 credits 的授权；执行中越过 100% 而没有授权时，其余的任务停下。
+
+授权只能由人发放：在终端里运行 `pixelgate authorize`，或者由 agent 调用 `authorize` 工具、由您在弹窗里确认。两种授权在发放时都写明张数的上限。大额的授权只对随后的一次提交有效，一小时之内没有用掉就失效；credits 的授权有效到当前窗口重置为止，每发出一个请求用掉一张。50%、80%、100% 三个阈值与十分之一的份额都是固定的，不能配置。
+
+## 10. 错误类别
 
 | 类别 | 含义 |
 | --- | --- |
-| `config_invalid` | 配置文件缺失、非法或不符合第 4 节 |
-| `auth_helper_failed` | helper 非零退出、超时或输出格式不符 |
-| `request_invalid` | 参数形态错误：类型不符、超长、`output_dir` 不是已存在目录的绝对路径 |
-| `input_missing`、`input_hash_mismatch`、`input_undecodable`、`input_too_large` | 输入图不存在、哈希不符、不能完整解码、超过字节或像素上限 |
-| `mask_mismatch` | mask 与 parent 的格式或尺寸不同，或没有 alpha 通道 |
-| `model_not_allowed`、`size_invalid`、`size_experimental`、`quality_invalid`、`background_invalid` | 型号不在白名单、尺寸不合法、尺寸落在实验区间、质量取值非法、背景取值非法 |
-| `target_denied` | 传输层拒绝了发往非回环地址或非 Images 路径的请求；正常调用不会触发，只出现在测试与日志里 |
-| `gateway_unreachable` | 连不上配置里的网关，请求没有发出；`state` 为 `failed`，不消耗额度 |
-| `upstream_interrupted` | 请求已发出，连接在响应读完之前中断；`state` 为 `unknown`，上游可能已经生成并消耗了额度 |
-| `upstream_error` | 上游返回明确的错误状态 |
-| `upstream_no_image`、`upstream_bad_image` | 响应里的图片数量不为 1，或 base64 非法、解码失败、超过像素上限 |
-| `response_too_large` | 响应累计读取超过 64 MiB，中止 |
-| `artifact_collision`、`artifact_write_failed` | 要写入的文件已存在，或写盘失败 |
-| `busy` | 已有调用在跑 |
-| `timeout` | 单次读写操作超过 600 秒 |
-| `cancelled` | 调用被取消；当前版本没有取消通道，不会写出这个类别（见第 6 节） |
+| `config_invalid` | 配置缺失、无法解析或者键不合法 |
+| `auth_helper_failed` | helper 无法运行，或者输出的形态不对 |
+| `request_invalid` | 参数的形态不合法 |
+| `input_missing`、`input_undecodable`、`input_too_large` | 输入图不存在；无法解码或格式不受支持；超出体积或像素上限 |
+| `not_found` | 图号、批次号或预设名不存在 |
+| `approval_required` | 大额或动用 credits，还没有授权 |
+| `target_denied` | 请求的目标不是配置里的网关地址；正常使用时不会遇到 |
+| `gateway_unreachable` | 连不上网关，请求没有发出 |
+| `upstream_interrupted`、`timeout`、`response_too_large` | 请求已经发出，结果未知 |
+| `upstream_error`、`upstream_no_image`、`upstream_bad_image` | 上游返回错误；响应里没有图片；图片无法解码 |
+| `library_error` | 生成库的格式不符，或者写盘失败 |
+| `cancelled` | 这一批被取消，任务没有发出 |
+| `internal_error` | 没有预料到的异常 |
 
-## 9. 安全边界
+## 11. 安全边界与须知
 
-- 构造客户端期间，临时摘掉 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_CUSTOM_HEADERS` 等 `OPENAI_*` 变量与各个代理环境变量，构造完成后原样放回；HTTP 客户端不读环境里的代理设置，也不读 `.env`。
-- 传输层只放行 `http://127.0.0.1:<配置端口>` 下的 `/v1/images/generations` 与 `/v1/images/edits`，不跟随重定向。
-- client key 只在进程内经 helper 取得，不进参数、日志、调用记录与返回。
-- stdout 上只有 MCP 协议帧；诊断信息写 stderr，而且不含 prompt、图片内容、上游原文与凭据。
+- 请求只发往配置里的回环地址，并且只发往生成与修改两个图像端点。配置只接受回环地址；传输层在建立连接之前核对协议、主机、端口与路径；HTTP 客户端不读取环境里的代理设置，不跟随重定向，也不自动重试。
+- client key 只经 helper 取得，只留在内存里，不进入日志、记录与输出。
+- 目录的权限是 0700，文件是 0600；写图片、输入图与导出的文件时都不覆盖已有的文件。
+- MCP 服务的标准输出只有协议帧，诊断写到错误输出。错误的说明不含提示词、上游响应的原文与配置的取值。
+- 上游返回的图片里内嵌着溯源记录，写明图片由模型生成。pixelgate 缺省原样保存上游返回的文件；`strip_metadata` 设为 `true` 时不保存这类附加数据。图片的像素在任何情形下都不作处理。使用生成的图片时，标识与声明的义务由使用者按所在地区与发表场合的规定承担。
+- 两条使用上的前提写在别的章节里，这里一并提醒：配置的 `model` 必须是网关里只归属订阅凭据的名字，否则请求可能走付费的路线（第 3 节）；用量的把关以网关后面只有一个订阅账户为前提（第 9 节）。
+- pixelgate 是非官方的个人项目，由仓库的所有者一人维护，与 OpenAI、Anthropic 没有关联。经网关使用订阅可能与服务方的条款相抵，是否使用由您自己判断。
 
-## 10. 开发
+## 12. 开发
 
 ```bash
-uv sync --locked --group dev --python 3.14
-uv run --locked pytest
+uv sync --locked --group dev
+uv run --locked python -m pytest
 ruff check .
 ruff format --check .
 basedpyright --pythonpath .venv/bin/python
 ```
 
-测试全部离线：`tests/conftest.py` 提供合成图片、假 HOME 下的合成 key、回环上的假网关、代理陷阱与诱饵网关，不访问真实网关。ruff（Python 的 lint 与格式化工具）与 basedpyright（Python 的类型检查器）不在项目环境里，需要另行安装。仓库不带 ruff 的规则配置，维护者用自己的全局配置检查，所以在别的环境里运行 `ruff check .` 的结果可能不同。类型检查的门槛是零诊断。
+测试全部离线：上游由测试目录里一个监听回环地址的假网关代替，不访问真实的网关。ruff（Python 的检查与格式化工具）与 basedpyright（Python 的类型检查器）不在项目环境里，需要另行安装；ruff 的规则集写在仓库的 `ruff.toml` 里。四条检查都以零问题为准。设计与模块的分工见 `docs/architecture.md`。
 
-## 11. 反馈与贡献
+## 13. 反馈与贡献
 
-问题与建议请在 GitHub 的 [issue](https://github.com/0-Br/pixelgate/issues) 里提出。pixelgate 目前不接受外部的代码贡献。
+问题与建议请在 GitHub 的 [issue](https://github.com/0-Br/pixelgate/issues) 里提出。pixelgate 不接受外部的代码贡献。
 
-## 12. 许可证
+## 14. 许可证
 
 MIT，见 [LICENSE](LICENSE)。

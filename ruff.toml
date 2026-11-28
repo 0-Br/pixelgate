@@ -1,0 +1,86 @@
+# 本仓库的 ruff 配置：规则集、行宽、引号与目标版本，
+# 以及本仓库的事实（src 与第一方的包名）。
+target-version = "py312"
+line-length = 88
+src = ["src", "tests"]
+
+# 排除规则对命令行里显式点名的文件同样生效；不设这一项时，点名的文件不受 exclude 约束
+force-exclude = true
+
+[format]
+quote-style = "double"
+# 格式化的范围只限 .py：ruff 会改写 Markdown 里的代码块，所以一切 Markdown 文件都不纳入格式化
+exclude = ["*.md"]
+
+[lint]
+select = [
+    "E",       # pycodestyle errors
+    "W",       # pycodestyle warnings
+    "F",       # pyflakes
+    "I",       # isort
+    "UP",      # pyupgrade
+    "B",       # flake8-bugbear
+    "SIM",     # flake8-simplify
+    "RUF",     # ruff-specific
+    "C4",      # flake8-comprehensions
+    "PIE",     # misc improvements
+    "PERF",    # perflint
+    "TC",      # flake8-type-checking
+    "ERA",     # 注释掉的代码
+    "PT",      # flake8-pytest-style
+    "PTH",     # 路径使用 pathlib
+    "T20",     # print 视为调试残留，正式输出使用 sys.stdout.write
+    "T10",     # breakpoint 与调试器导入
+    "BLE",     # 宽泛的异常捕获
+    "S110",    # except 后直接 pass
+    "PLR2004", # 有含义的字面量提取为命名常量
+    "G",       # logging 调用的格式写法
+    "LOG",     # logging 的用法
+    "N",       # 命名
+    "PLC0415", # 导入放在模块顶层
+    "ANN",     # 类型标注
+    "D100",    # 模块 docstring
+    "D101",    # 类 docstring
+    "D102",    # 公共方法 docstring
+    "D103",    # 公共函数 docstring
+    "PLE",     # pylint errors
+    "PLW",     # pylint warnings
+    "A",       # 遮蔽内置名
+    "DTZ",     # 不带时区的 datetime
+    "NPY",     # numpy 的废弃用法
+    "FURB",    # refurb
+    "ISC",     # 隐式字符串拼接
+    "ARG",     # 未使用的参数
+    "TID251",  # 禁用的接口，名单在 [lint.flake8-tidy-imports.banned-api]
+    "TID252",  # 相对导入，范围由 ban-relative-imports 决定
+    "PGH003",  # 不点名错误码的 type: ignore
+    "PGH004",  # 不点名规则码的 noqa
+    "ASYNC",   # async 函数里的阻塞调用
+    "S102",    # exec
+    "S113",    # 不带超时的网络请求
+    "S307",    # eval
+    "S506",    # yaml.load 的不安全加载器
+]
+ignore = [
+    "RUF001", # 中文字符不属于有歧义的 Unicode
+    "RUF002", # 中文 docstring
+    "RUF003", # 中文注释
+    "E741",   # 科学计算中常用单字母变量名
+    "N803",   # 参数名大小写：科学计算沿用数学记号
+    "N806",   # 函数内变量名大小写：同上
+]
+
+[lint.isort]
+known-first-party = ["pixelgate"]
+
+[lint.flake8-tidy-imports]
+# 包内的导入一律写成绝对导入；默认值只禁上级的相对导入，同级的相对导入同样要禁
+ban-relative-imports = "all"
+
+[lint.flake8-tidy-imports.banned-api]
+"__future__.annotations".msg = "全局标准不使用延迟求值的注解"
+
+[lint.per-file-ignores]
+# 测试目录：断言里的字面量、夹具与桩的未用参数、测试函数的 docstring 不作要求。
+# 模式以 / 开头，按绝对路径匹配，路径上任何一级名叫 tests 的目录都命中。
+"/**/tests/**" = ["PLR2004", "ARG", "D100", "D101", "D102", "D103"]

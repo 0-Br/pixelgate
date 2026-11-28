@@ -1,7 +1,7 @@
 [project]
 name = "pixelgate"
 dynamic = ["version"]
-description = "经本机回环网关调用订阅图像后端的 stdio MCP 服务"
+description = "经本机回环网关调用订阅图像后端的出图工具箱"
 requires-python = ">=3.12"
 dependencies = [
     "openai==3.13.0",
@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
-pixelgate = "pixelgate.server:main"
+pixelgate = "pixelgate.cli:main"
 
 [dependency-groups]
 dev = [

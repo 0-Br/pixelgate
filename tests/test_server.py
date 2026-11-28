@@ -1,464 +1,422 @@
-"""server 模块：tools/list 定义、两个工具的调用、并发锁与命令行入口。
+"""MCP 服务：工具的清单与定义、六个工具的调用、错误的返回、服务的说明与指南。
 
-MCP 侧的用例都经真实的 stdio 传输起一个子进程，跑的是 `[project.scripts]` 装出来的
-`pixelgate`；子进程的 HOME 显式指向假 HOME，配置指向回环上的假网关，所以它取的是合成
-key、连的是假服务。
+服务经库自带的进程内客户端连接，走完整的协议；上游是回环的假网关，三个根在临时目录里。
 """
 
-import json
-import os
-import subprocess
-import sys
-from collections.abc import Callable
+import base64
+import io
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
 import anyio
 import mcp.types as types
 import pytest
-from conftest import CLIENT_KEY, FakeGateway
 from mcp.client.client import Client
-from mcp.client.stdio import StdioServerParameters
-from mcp.types import LATEST_PROTOCOL_VERSION
+from mcp.server.lowlevel import Server
+from PIL import Image
 
-from pixelgate.schemas import (
-    EditRequest,
-    GenerateRequest,
-    ImageRef,
-    ReceiptSummary,
-    parse_config,
-)
+from conftest import TomlValue
+from fake_gateway import FakeGateway, FakeResponse, png_bytes
+from pixelgate.config import Roots, init_roots, load_config
+from pixelgate.errors import ErrorCategory, PixelgateError
+from pixelgate.gateway import QuotaReading
+from pixelgate.library import BatchRequest, Library
+from pixelgate.quota import Quota
 from pixelgate.server import (
+    GUIDE_TOPICS,
+    INSTRUCTIONS,
+    INSTRUCTIONS_MAX_CHARS,
     REQUIRES_USER_INTERACTION,
-    SERVER_NAME,
-    TOOL_EDIT,
-    TOOL_GENERATE,
+    TOOL_NAMES,
     build_server,
-    build_tools,
+    read_guide,
 )
 
-#: 装在本环境里的入口脚本，等同于 `uv run --locked --group dev pixelgate`，
-#: 只是省掉每次派发时 uv 重新解析环境的开销。
-SCRIPT = Path(sys.executable).parent / "pixelgate"
-PROMPT = "一张示意图"
-EXAMPLE_CONFIG = Path(__file__).resolve().parents[1] / "config.example.json"
+#: 高于任何实际的读数重置时刻，使测试里的读数一直有效。
+FAR_RESET = 4_000_000_000
+TASK = {"name": "示意", "prompt": "一张示意图"}
 
 
 @pytest.fixture
-def server_config(
-    tmp_path: Path, config_data: dict[str, Any], fake_gateway: FakeGateway
-) -> Path:
-    """指向假网关的配置文件，供子进程用。"""
-    config_data["base_url"] = f"http://127.0.0.1:{fake_gateway.port}/v1"
-    path = tmp_path / "config.json"
-    path.write_text(json.dumps(config_data), encoding="utf-8")
-    return path
-
-
-@pytest.fixture
-def server_params(server_config: Path, fake_home: Path) -> StdioServerParameters:
-    return StdioServerParameters(
-        command=str(SCRIPT),
-        args=["--config", str(server_config)],
-        env={"HOME": str(fake_home)},
+def ready_roots(
+    roots: Roots,
+    fake_gateway: FakeGateway,
+    valid_config: dict[str, TomlValue],
+    write_config: Callable[[Mapping[str, TomlValue]], Path],
+) -> Roots:
+    """建立好配置与数据根的三个根，配置指向假网关。"""
+    init_roots(roots)
+    write_config(
+        {**valid_config, "base_url": f"http://127.0.0.1:{fake_gateway.port}/v1"}
     )
+    return roots
 
 
-async def _list_tools(params: StdioServerParameters) -> types.ListToolsResult:
-    async with Client(params) as client:
-        return await client.list_tools()
+@pytest.fixture
+def server(ready_roots: Roots) -> Server[Any]:
+    return build_server(ready_roots)
 
 
-async def _call_tool(
-    params: StdioServerParameters, name: str, arguments: dict[str, Any]
+def session[T](server: Server[Any], action: Callable[[Client], Awaitable[T]]) -> T:
+    """连上服务，执行一段客户端的动作，返回它的结果。"""
+
+    async def main() -> T:
+        async with Client(server) as client:
+            return await action(client)
+
+    return anyio.run(main)
+
+
+def call(
+    server: Server[Any], name: str, arguments: dict[str, Any]
 ) -> types.CallToolResult:
-    async with Client(params) as client:
+    async def action(client: Client) -> types.CallToolResult:
         return await client.call_tool(name, arguments)
 
-
-async def _call_twice(
-    params: StdioServerParameters,
-    name: str,
-    arguments: dict[str, Any],
-    delay: float,
-) -> dict[int, types.CallToolResult]:
-    """同一会话里并发发两次调用，第二次在第一次还没返回时进去。"""
-    results: dict[int, types.CallToolResult] = {}
-    async with Client(params) as client:
-
-        async def one(index: int) -> None:
-            results[index] = await client.call_tool(name, arguments)
-
-        async with anyio.create_task_group() as task_group:
-            task_group.start_soon(one, 0)
-            await anyio.sleep(delay)
-            task_group.start_soon(one, 1)
-    return results
+    return session(server, action)
 
 
-def run_cli(args: list[str], home: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [str(SCRIPT), *args],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-        env={**os.environ, "HOME": str(home)},
+def tools(server: Server[Any]) -> dict[str, types.Tool]:
+    async def action(client: Client) -> types.ListToolsResult:
+        return await client.list_tools()
+
+    return {tool.name: tool for tool in session(server, action).tools}
+
+
+def text_of(result: types.CallToolResult) -> str:
+    return "\n".join(
+        item.text for item in result.content if isinstance(item, types.TextContent)
     )
 
 
-def text_blocks(result: types.CallToolResult) -> list[types.TextContent]:
-    return [item for item in result.content if isinstance(item, types.TextContent)]
-
-
-def image_blocks(result: types.CallToolResult) -> list[types.ImageContent]:
+def images_of(result: types.CallToolResult) -> list[types.ImageContent]:
     return [item for item in result.content if isinstance(item, types.ImageContent)]
 
 
-def summary_of(result: types.CallToolResult) -> ReceiptSummary:
-    return ReceiptSummary.model_validate(result.structured_content)
+def decoded(block: types.ImageContent) -> Image.Image:
+    image = Image.open(io.BytesIO(base64.b64decode(block.data)))
+    image.load()
+    return image
 
 
-# --- 服务名 ---
+def generated_ids(server: Server[Any], count: int = 1) -> list[str]:
+    """经 `generate` 出一批图，返回各图的图号。"""
+    tasks = [{"name": f"t{index}", "prompt": "一张示意图"} for index in range(count)]
+    result = call(server, "generate", {"tasks": tasks})
+    assert not result.is_error, text_of(result)
+    batch_id = text_of(result).split("：")[0].removeprefix("批次 ")
+    return [f"{batch_id}/{number:02d}" for number in range(1, count + 1)]
 
 
-def test_build_server_names_the_service_pixelgate(
-    config_data: dict[str, Any],
-) -> None:
-    """不起子进程，直接看构建出的服务在 initialize 里报的名字。"""
-    server = build_server(parse_config(config_data))
-    assert SERVER_NAME == "pixelgate"
-    assert server.create_initialization_options().server_name == "pixelgate"
+# -----------------------------------------------------------------------------
+# 工具的定义
 
 
-# --- tools/list ---
+def test_tool_list_is_exactly_six(server: Server[Any]) -> None:
+    assert tuple(tools(server)) == TOOL_NAMES
+    assert len(TOOL_NAMES) == 6
 
 
-def test_tools_list_has_exactly_the_two_tools(
-    server_params: StdioServerParameters,
-) -> None:
-    listed = anyio.run(_list_tools, server_params)
-    assert [tool.name for tool in listed.tools] == [TOOL_GENERATE, TOOL_EDIT]
+def test_only_authorize_requires_user_interaction(server: Server[Any]) -> None:
+    flags = {
+        name: (tool.meta or {}).get(REQUIRES_USER_INTERACTION) is True
+        for name, tool in tools(server).items()
+    }
+    assert flags == {name: name == "authorize" for name in TOOL_NAMES}
 
 
-def test_every_tool_requires_user_interaction(
-    server_params: StdioServerParameters,
-) -> None:
-    listed = anyio.run(_list_tools, server_params)
-    for tool in listed.tools:
-        assert tool.meta is not None
-        # 值必须是 JSON 布尔真，别的取值宿主会忽略。
-        assert tool.meta[REQUIRES_USER_INTERACTION] is True
+def test_generate_schema_comes_from_batch_request(server: Server[Any]) -> None:
+    schema = tools(server)["generate"].input_schema
+    base = BatchRequest.model_json_schema()
+    properties = dict(schema["properties"])
+    wait = properties.pop("wait")
+    assert properties == base["properties"]
+    assert schema["$defs"] == base["$defs"]
+    assert schema["required"] == base["required"]
+    assert wait["type"] == "boolean"
+    assert wait["default"] is True
 
 
-def test_tool_schemas_come_from_the_models(
-    server_params: StdioServerParameters,
-) -> None:
-    listed = anyio.run(_list_tools, server_params)
-    schemas = {tool.name: tool for tool in listed.tools}
-    assert schemas[TOOL_GENERATE].input_schema == GenerateRequest.model_json_schema()
-    assert schemas[TOOL_EDIT].input_schema == EditRequest.model_json_schema()
-    for tool in listed.tools:
-        assert tool.output_schema == ReceiptSummary.model_json_schema()
-
-
-def test_tool_input_schemas_keep_their_local_refs_resolvable() -> None:
-    """嵌套模型在 schema 里是 `$defs` 加本地 `$ref`，核对每个引用都能在本文档内解析。"""
-    for tool in build_tools():
-        definitions = tool.input_schema.get("$defs", {})
-        assert "ImageRef" in definitions
-        for ref in _collect_refs(tool.input_schema):
-            assert ref.startswith("#/$defs/")
-            assert ref.removeprefix("#/$defs/") in definitions
-
-
-def _collect_refs(node: object) -> list[str]:
+def _refs(node: object) -> Iterator[str]:
     if isinstance(node, dict):
-        found: list[str] = []
         for key, value in node.items():
             if key == "$ref" and isinstance(value, str):
-                found.append(value)
+                yield value
             else:
-                found.extend(_collect_refs(value))
-        return found
-    if isinstance(node, list):
-        return [ref for item in node for ref in _collect_refs(item)]
-    return []
+                yield from _refs(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _refs(item)
 
 
-def test_tool_descriptions_are_written_for_the_caller() -> None:
-    """工具描述是自己写的一句话，不是模型 docstring 顺带渗进来的那句。"""
-    for tool in build_tools():
-        assert tool.description is not None
-        assert "inputSchema" not in tool.description
-        assert "JSON schema" not in tool.description
+def _resolve(schema: dict[str, Any], ref: str) -> object:
+    assert ref.startswith("#/"), ref
+    node: object = schema
+    for part in ref[2:].split("/"):
+        assert isinstance(node, dict), ref
+        node = node[part]
+    return node
 
 
-def test_schema_descriptions_do_not_talk_about_the_schema() -> None:
-    """pydantic 把模型 docstring 放进 schema 的 description，它会随 schema 送到调用方。
-
-    所以那句话也得是写给调用方的：不复述“本模型的 schema 就是 inputSchema”这类维护者
-    才关心的事实。
-    """
-    for tool in build_tools():
-        for schema in (tool.input_schema, tool.output_schema or {}):
-            description = schema.get("description", "")
-            assert "inputSchema" not in description
-            assert "outputSchema" not in description
+@pytest.mark.parametrize("name", TOOL_NAMES)
+def test_input_schema_is_self_contained_object(server: Server[Any], name: str) -> None:
+    schema = tools(server)[name].input_schema
+    assert schema["type"] == "object"
+    for ref in _refs(schema):
+        assert isinstance(_resolve(schema, ref), dict)
 
 
-# --- 两个工具的成功调用 ---
+def test_tools_declare_no_output_schema(server: Server[Any]) -> None:
+    assert all(tool.output_schema is None for tool in tools(server).values())
 
 
-def test_generate_image_returns_summary_text_and_preview(
-    server_params: StdioServerParameters,
-    fake_gateway: FakeGateway,
-    tmp_output_dir: Path,
-) -> None:
-    arguments = {"prompt": PROMPT, "output_dir": str(tmp_output_dir)}
-    result = anyio.run(_call_tool, server_params, TOOL_GENERATE, arguments)
-    assert result.is_error is False
-    summary = summary_of(result)
-    assert summary.state == "completed"
-    assert summary.operation == "generate"
-    assert summary.output is not None
-    assert len(text_blocks(result)) == 1
-    [image] = image_blocks(result)
-    assert image.mime_type == "image/jpeg"
-    assert fake_gateway.count == 1
+# -----------------------------------------------------------------------------
+# generate 与 collect
 
 
-def test_generate_image_leaves_the_artifact_set_on_disk(
-    server_params: StdioServerParameters, tmp_output_dir: Path
-) -> None:
-    arguments = {"prompt": PROMPT, "output_dir": str(tmp_output_dir)}
-    result = anyio.run(_call_tool, server_params, TOOL_GENERATE, arguments)
-    summary = summary_of(result)
-    assert summary.artifact_dir is not None
-    directory = Path(summary.artifact_dir)
-    assert {item.name for item in directory.iterdir()} == {
-        "prompt.txt",
-        "request.json",
-        "receipt.json",
-        "image.png",
-        "preview.jpg",
-    }
-
-
-def test_edit_image_returns_the_same_shape(
-    server_params: StdioServerParameters,
-    tmp_output_dir: Path,
-    make_png: Callable[..., ImageRef],
-) -> None:
-    parent = make_png(64, 64)
-    arguments = {
-        "prompt": PROMPT,
-        "parent": parent.model_dump(),
-        "output_dir": str(tmp_output_dir),
-        "mask": make_png(64, 64, "RGBA").model_dump(),
-    }
-    result = anyio.run(_call_tool, server_params, TOOL_EDIT, arguments)
-    assert result.is_error is False
-    summary = summary_of(result)
-    assert summary.state == "completed"
-    assert summary.operation == "edit"
-    assert summary.artifact_dir is not None
-    inputs = Path(summary.artifact_dir) / "inputs"
-    assert {item.name for item in inputs.iterdir()} == {"parent.png", "mask.png"}
-    assert len(image_blocks(result)) == 1
-
-
-def test_the_returned_payload_carries_no_credential(
-    server_params: StdioServerParameters, tmp_output_dir: Path
-) -> None:
-    """凭据不进返回：文本块与 structuredContent 的序列化全文都扫一遍合成 key。"""
-    arguments = {"prompt": PROMPT, "output_dir": str(tmp_output_dir)}
-    result = anyio.run(_call_tool, server_params, TOOL_GENERATE, arguments)
-    assert result.is_error is False
-    payload = json.dumps(
-        result.model_dump(by_alias=True, mode="json"), ensure_ascii=False
-    )
-    assert CLIENT_KEY not in payload
-    assert "Bearer" not in payload
-    for text in text_blocks(result):
-        assert CLIENT_KEY not in text.text
-
-
-def test_successful_text_block_names_the_artifacts(
-    server_params: StdioServerParameters, tmp_output_dir: Path
-) -> None:
-    arguments = {"prompt": PROMPT, "output_dir": str(tmp_output_dir)}
-    result = anyio.run(_call_tool, server_params, TOOL_GENERATE, arguments)
-    summary = summary_of(result)
-    assert summary.output is not None
-    [text] = text_blocks(result)
-    assert summary.output.path in text.text
-    assert "completed" in text.text
-    assert PROMPT not in text.text
-
-
-# --- 失败路径 ---
-
-
-def test_upstream_failure_is_reported_as_a_tool_error(
-    server_params: StdioServerParameters,
-    fake_gateway: FakeGateway,
-    tmp_output_dir: Path,
-) -> None:
-    fake_gateway.mode = "status_5xx"
-    arguments = {"prompt": PROMPT, "output_dir": str(tmp_output_dir)}
-    result = anyio.run(_call_tool, server_params, TOOL_GENERATE, arguments)
-    assert result.is_error is True
-    summary = summary_of(result)
-    assert summary.state == "failed"
-    assert summary.error is not None
-    assert summary.error.category == "upstream_error"
-    assert summary.error.http_status == 503
-    [text] = text_blocks(result)
-    assert "upstream_error" in text.text
-    assert PROMPT not in text.text
-    # 上游响应体的原文不进返回。
-    assert "上游暂时不可用" not in text.text
-    assert image_blocks(result) == []
-
-
-def test_invalid_arguments_are_reported_without_reaching_the_gateway(
-    server_params: StdioServerParameters,
-    fake_gateway: FakeGateway,
-    tmp_output_dir: Path,
-) -> None:
-    arguments = {"prompt": "", "output_dir": str(tmp_output_dir)}
-    result = anyio.run(_call_tool, server_params, TOOL_GENERATE, arguments)
-    assert result.is_error is True
-    summary = summary_of(result)
-    assert summary.error is not None
-    assert summary.error.category == "request_invalid"
-    assert summary.artifact_dir is None
-    assert fake_gateway.count == 0
-
-
-def test_an_unknown_tool_name_is_reported_without_a_receipt(
-    server_params: StdioServerParameters, fake_gateway: FakeGateway
-) -> None:
-    """未知工具没有 operation、也没有回执可言，所以只回文本，不编造一份摘要。"""
-    result = anyio.run(_call_tool, server_params, "paint_image", {})
-    assert result.is_error is True
+def test_generate_waits_and_returns_text_and_sheet(server: Server[Any]) -> None:
+    result = call(server, "generate", {"note": "一批", "tasks": [TASK]})
+    assert not result.is_error
     assert result.structured_content is None
-    [text] = text_blocks(result)
-    assert "paint_image" in text.text
-    assert fake_gateway.count == 0
+    assert [type(item) for item in result.content] == [
+        types.TextContent,
+        types.ImageContent,
+    ]
+    [sheet] = images_of(result)
+    assert sheet.mime_type == "image/jpeg"
+    assert decoded(sheet).format == "JPEG"
+    assert "completed" in text_of(result)
 
 
-# --- 并发 ---
+def test_generate_without_wait_then_collect(server: Server[Any]) -> None:
+    async def action(
+        client: Client,
+    ) -> tuple[types.CallToolResult, types.CallToolResult]:
+        first = await client.call_tool("generate", {"tasks": [TASK], "wait": False})
+        batch_id = text_of(first).split("：")[0].removeprefix("批次 ")
+        second = await client.call_tool("collect", {"batch_id": batch_id})
+        return first, second
+
+    first, second = session(server, action)
+    assert not first.is_error
+    assert len(images_of(first)) <= 1
+    assert not second.is_error
+    assert "已出完" in text_of(second)
+    assert len(images_of(second)) == 1
 
 
-def test_a_second_concurrent_call_is_refused_as_busy(
-    server_params: StdioServerParameters,
-    fake_gateway: FakeGateway,
-    tmp_output_dir: Path,
+def test_collect_unknown_batch_is_not_found(server: Server[Any]) -> None:
+    result = call(server, "collect", {"batch_id": "20261128T000000-0000"})
+    assert result.is_error
+    assert ErrorCategory.NOT_FOUND.value in text_of(result)
+
+
+def test_blocking_call_leaves_protocol_responsive(
+    server: Server[Any], fake_gateway: FakeGateway
 ) -> None:
-    fake_gateway.mode = "sleep"
-    fake_gateway.sleep_seconds = 3.0
-    arguments = {"prompt": PROMPT, "output_dir": str(tmp_output_dir)}
-    results = anyio.run(_call_twice, server_params, TOOL_GENERATE, arguments, 0.8)
-    first, second = results[0], results[1]
-    assert first.is_error is False
-    assert summary_of(first).state == "completed"
-    assert second.is_error is True
-    refused = summary_of(second)
-    assert refused.error is not None
-    assert refused.error.category == "busy"
-    assert refused.artifact_dir is None
-    # 被拒的那一次一个请求都不发，网关只收到第一次的。
-    assert fake_gateway.count == 1
+    fake_gateway.queue(FakeResponse(hold=True))
+    order: list[str] = []
+
+    async def action(client: Client) -> None:
+        async def generate() -> None:
+            await client.call_tool("generate", {"tasks": [TASK]})
+            order.append("generate")
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(generate)
+            await anyio.sleep(0.2)
+            await client.call_tool("guide", {})
+            order.append("guide")
+            fake_gateway.release()
+
+    session(server, action)
+    assert order == ["guide", "generate"]
 
 
-# --- 命令行入口 ---
-
-
-def test_help_exits_zero(fake_home: Path) -> None:
-    completed = run_cli(["--help"], fake_home)
-    assert completed.returncode == 0
-    assert "check-config" in completed.stdout
-
-
-def test_missing_config_option_exits_two(fake_home: Path) -> None:
-    completed = run_cli([], fake_home)
-    assert completed.returncode == 2
-
-
-def test_check_config_prints_ok(server_config: Path, fake_home: Path) -> None:
-    completed = run_cli(["check-config", "--config", str(server_config)], fake_home)
-    assert completed.returncode == 0
-    assert completed.stdout.strip() == "ok"
-
-
-def test_check_config_accepts_the_shipped_example(
-    tmp_path: Path, key_helper: Path, fake_home: Path
+def test_credits_rejection_passes_after_authorize(
+    server: Server[Any], ready_roots: Roots
 ) -> None:
-    """样例里只有 helper 路径是占位值；换成替身后，其余字段原样通过校验。"""
-    data: dict[str, Any] = json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
-    data["client_key_helper"] = str(key_helper)
-    path = tmp_path / "example.json"
-    path.write_text(json.dumps(data), encoding="utf-8")
-    completed = run_cli(["check-config", "--config", str(path)], fake_home)
-    assert completed.returncode == 0
-    assert completed.stdout.strip() == "ok"
-
-
-def test_check_config_rejects_an_unknown_field(
-    tmp_path: Path, config_data: dict[str, Any], fake_home: Path
-) -> None:
-    config_data["api_key"] = "test-client-key"
-    path = tmp_path / "bad.json"
-    path.write_text(json.dumps(config_data), encoding="utf-8")
-    completed = run_cli(["check-config", "--config", str(path)], fake_home)
-    assert completed.returncode == 2
-    assert "config_invalid" in completed.stderr
-    assert completed.stdout.strip() == ""
-
-
-def test_serving_with_an_invalid_config_exits_two(
-    tmp_path: Path, config_data: dict[str, Any], fake_home: Path
-) -> None:
-    config_data["api_key"] = "test-client-key"
-    path = tmp_path / "bad.json"
-    path.write_text(json.dumps(config_data), encoding="utf-8")
-    completed = run_cli(["--config", str(path)], fake_home)
-    assert completed.returncode == 2
-    assert "config_invalid" in completed.stderr
-
-
-def test_missing_config_file_exits_two(tmp_path: Path, fake_home: Path) -> None:
-    completed = run_cli(["--config", str(tmp_path / "absent.json")], fake_home)
-    assert completed.returncode == 2
-    assert "config_invalid" in completed.stderr
-
-
-def test_stdout_carries_only_json_rpc_frames(
-    server_config: Path, fake_home: Path
-) -> None:
-    """服务模式下 stdout 逐行都是可解析的 JSON，诊断信息只能走 stderr。"""
-    request = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": LATEST_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "stdout-probe", "version": "0"},
-        },
-    }
-    completed = subprocess.run(
-        [str(SCRIPT), "--config", str(server_config)],
-        input=json.dumps(request) + "\n",
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-        env={**os.environ, "HOME": str(fake_home)},
+    quota = Quota(
+        ready_roots.state_dir,
+        load_config(ready_roots),
+        Library(ready_roots.data_dir),
     )
-    lines = [line for line in completed.stdout.splitlines() if line.strip()]
-    assert lines, "服务模式下 stdout 应至少有一帧 initialize 响应"
-    for line in lines:
-        assert isinstance(json.loads(line), dict)
+    quota.observe(
+        QuotaReading(
+            used_percent=100,
+            window_minutes=1440,
+            reset_at=FAR_RESET,
+            active_limit="imagegen_premium",
+            has_credits=None,
+            credits_balance=None,
+            observed_at="2026-11-28T00:00:00Z",
+        )
+    )
+
+    async def action(
+        client: Client,
+    ) -> tuple[types.CallToolResult, types.CallToolResult, types.CallToolResult]:
+        refused = await client.call_tool("generate", {"tasks": [TASK]})
+        granted = await client.call_tool(
+            "authorize", {"kind": "credits", "images": 1, "reason": "补一张图"}
+        )
+        passed = await client.call_tool("generate", {"tasks": [TASK]})
+        return refused, granted, passed
+
+    refused, granted, passed = session(server, action)
+    assert refused.is_error
+    assert ErrorCategory.APPROVAL_REQUIRED.value in text_of(refused)
+    assert not granted.is_error
+    assert "credits" in text_of(granted)
+    assert not passed.is_error
+    assert "completed" in text_of(passed)
+
+
+# -----------------------------------------------------------------------------
+# view 与 mark
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"max_edge": 16},
+        {"crop": [0.0, 0.0, 0.5, 0.5]},
+        {"background": "#ffffff"},
+        {"compare": True},
+    ],
+    ids=["full", "crop", "background", "compare"],
+)
+def test_view_returns_one_image(server: Server[Any], extra: dict[str, Any]) -> None:
+    ids = generated_ids(server, 2)
+    if extra.get("compare"):
+        arguments: dict[str, Any] = {"compare": ids}
+    else:
+        arguments = {"ref": ids[0], **extra}
+    result = call(server, "view", arguments)
+    assert not result.is_error, text_of(result)
+    assert len(images_of(result)) == 1
+    assert len(result.content) == 2
+
+
+def test_view_crop_keeps_resolution(server: Server[Any]) -> None:
+    [image_id] = generated_ids(server)
+    result = call(server, "view", {"ref": image_id, "crop": [0.0, 0.0, 0.5, 0.5]})
+    [block] = images_of(result)
+    assert decoded(block).size == (16, 12)
+
+
+def test_view_batch_returns_sheet(server: Server[Any]) -> None:
+    [image_id] = generated_ids(server)
+    result = call(server, "view", {"ref": image_id.split("/")[0]})
+    [block] = images_of(result)
+    assert block.mime_type == "image/jpeg"
+
+
+def test_view_reports_alpha_stats(
+    server: Server[Any], fake_gateway: FakeGateway
+) -> None:
+    fake_gateway.queue(FakeResponse(image=png_bytes(8, 8, "RGBA")))
+    [image_id] = generated_ids(server)
+    result = call(server, "view", {"ref": image_id})
+    assert "全透明" in text_of(result)
+
+
+def test_mark_updates_record(server: Server[Any], ready_roots: Roots) -> None:
+    [image_id] = generated_ids(server)
+    result = call(server, "mark", {"id": image_id, "mark": "selected", "note": "就它"})
+    assert not result.is_error
+    record = Library(ready_roots.data_dir).load_image(image_id)
+    assert record.mark == "selected"
+    assert [note.text for note in record.notes] == ["就它"]
+
+
+# -----------------------------------------------------------------------------
+# 错误的返回
+
+
+def test_unknown_tool_returns_error(server: Server[Any]) -> None:
+    result = call(server, "generate_image", {})
+    assert result.is_error
+    assert "generate_image" in text_of(result)
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("generate", {}),
+        ("generate", {"tasks": [TASK], "wait": "yes"}),
+        ("generate", {"tasks": [TASK], "size": "1024x1024"}),
+        ("collect", {}),
+        ("view", {}),
+        ("view", {"ref": "a", "compare": ["b"]}),
+        ("mark", {"id": "20261128T000000-0000/01", "mark": "bogus"}),
+        ("authorize", {"kind": "huge", "images": 1, "reason": "x"}),
+        ("guide", {"topic": "nope"}),
+    ],
+)
+def test_invalid_arguments_return_request_invalid(
+    server: Server[Any], name: str, arguments: dict[str, Any]
+) -> None:
+    result = call(server, name, arguments)
+    assert result.is_error
+    assert ErrorCategory.REQUEST_INVALID.value in text_of(result)
+
+
+def test_unexpected_exception_returns_internal_error(
+    server: Server[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "不应外露的原文-7f3a"
+
+    def explode(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(Library, "set_mark", explode)
+    result = call(server, "mark", {"id": "20261128T000000-0000/01", "mark": "selected"})
+    assert result.is_error
+    assert ErrorCategory.INTERNAL_ERROR.value in text_of(result)
+    assert secret not in text_of(result)
+
+
+def test_build_server_needs_initialized_roots(roots: Roots) -> None:
+    with pytest.raises(PixelgateError) as caught:
+        build_server(roots)
+    assert caught.value.category is ErrorCategory.CONFIG_INVALID
+
+
+# -----------------------------------------------------------------------------
+# 服务的说明与指南
+
+
+def test_instructions_within_limit(server: Server[Any]) -> None:
+    async def action(client: Client) -> str | None:
+        return client.instructions
+
+    instructions = session(server, action)
+    assert instructions == INSTRUCTIONS
+    assert 0 < len(INSTRUCTIONS) <= INSTRUCTIONS_MAX_CHARS == 4096
+    assert "guide" in INSTRUCTIONS
+
+
+def test_guide_topics() -> None:
+    files = {
+        item.name.removesuffix(".md")
+        for item in (resources.files("pixelgate") / "guide").iterdir()
+        if item.name.endswith(".md")
+    }
+    assert set(GUIDE_TOPICS) == files
+    assert len(GUIDE_TOPICS) == 7
+    for topic in GUIDE_TOPICS:
+        assert read_guide(topic).startswith("# ")
+
+
+def test_guide_tool_lists_topics(server: Server[Any]) -> None:
+    result = call(server, "guide", {})
+    assert not result.is_error
+    assert all(topic in text_of(result) for topic in GUIDE_TOPICS)
+
+
+def test_guide_tool_returns_topic(server: Server[Any]) -> None:
+    result = call(server, "guide", {"topic": "limits"})
+    assert text_of(result) == read_guide("limits")
