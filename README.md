@@ -28,7 +28,7 @@ pixelgate 处于 0.x 阶段，不承诺兼容：配置的键、命令、MCP 工�
 ## 3. 安装与初始化
 
 ```bash
-uv tool install --managed-python --python 3.14 "pixelgate @ git+https://github.com/0-Br/pixelgate@v0.1.2"
+uv tool install --managed-python --python 3.14 "pixelgate @ git+https://github.com/0-Br/pixelgate@v0.2.0"
 pixelgate init
 ```
 
